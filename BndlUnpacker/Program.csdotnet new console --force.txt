@@ -1,0 +1,358 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json;
+
+namespace NfsMwBndlUnpacker;
+
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            Console.WriteLine("Usage:");
+            Console.WriteLine("  NfsMwBndlUnpacker.exe <file.bndl | folder> [output_folder]");
+            Console.WriteLine("  (You can also drag and drop a .BNDL file or folder onto the .exe in Windows Explorer)");
+            return 1;
+        }
+
+        string inputPath = Path.GetFullPath(args[0]);
+        string? customOutRoot = args.Length > 1 ? Path.GetFullPath(args[1]) : null;
+
+        try
+        {
+            if (File.Exists(inputPath))
+            {
+                string outDir = customOutRoot ?? Path.Combine(
+                    Path.GetDirectoryName(inputPath)!,
+                    Path.GetFileNameWithoutExtension(inputPath) + "_unpacked");
+
+                UnpackSingleFile(inputPath, outDir);
+            }
+            else if (Directory.Exists(inputPath))
+            {
+                string outRoot = customOutRoot ?? inputPath + "_unpacked";
+                var bndlFiles = Directory.EnumerateFiles(inputPath, "*.bndl", SearchOption.AllDirectories);
+
+                int count = 0;
+                foreach (string file in bndlFiles)
+                {
+                    string relPath = Path.GetRelativePath(inputPath, file);
+                    string targetDir = Path.Combine(outRoot, Path.ChangeExtension(relPath, null));
+                    UnpackSingleFile(file, targetDir);
+                    count++;
+                }
+
+                Console.WriteLine($"Finished batch unpacking {count} bundle(s) into: {outRoot}");
+            }
+            else
+            {
+                Console.Error.WriteLine($"Path not found: {inputPath}");
+                return 1;
+            }
+
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static void UnpackSingleFile(string bndlPath, string outputDir)
+    {
+        byte[] fileBytes = File.ReadAllBytes(bndlPath);
+        BndlArchive archive = BndlArchive.Parse(Path.GetFileName(bndlPath), fileBytes);
+
+        Directory.CreateDirectory(outputDir);
+
+        if (archive.DebugXml.Length > 0)
+        {
+            File.WriteAllBytes(Path.Combine(outputDir, "_debug_info.xml"), archive.DebugXml);
+        }
+
+        var manifestEntries = new List<object>();
+
+        foreach (BndlResource res in archive.Resources)
+        {
+            // HOOK: Insert your own custom filtering, asset conversion, or memory pipeline here.
+            string typeFolder = Path.Combine(outputDir, res.TypeName);
+            Directory.CreateDirectory(typeFolder);
+
+            var chunkRecords = new List<object>();
+
+            foreach (BndlChunk chunk in res.Chunks)
+            {
+                string chunkFileName = $"{res.ResourceId:X16}_chunk{chunk.Index}.bin";
+                string chunkFilePath = Path.Combine(typeFolder, chunkFileName);
+                File.WriteAllBytes(chunkFilePath, chunk.Data);
+
+                chunkRecords.Add(new
+                {
+                    chunk = chunk.Index,
+                    file = $"{res.TypeName}/{chunkFileName}",
+                    offset = $"0x{chunk.AbsoluteOffset:X}",
+                    compressedSize = chunk.CompressedSize,
+                    uncompressedSize = chunk.Data.Length,
+                    alignment = chunk.Alignment
+                });
+            }
+
+            manifestEntries.Add(new
+            {
+                index = res.Index,
+                resourceId = $"{res.ResourceId:X16}",
+                importHash = $"{res.ImportHash:X16}",
+                typeId = $"0x{res.TypeId:X4}",
+                typeName = res.TypeName,
+                importOffsetInChunk0 = $"0x{res.ImportOffset:X}",
+                importCount = res.ImportCount,
+                streamIndex = res.StreamIndex,
+                chunks = chunkRecords
+            });
+        }
+
+        var manifest = new
+        {
+            sourceFile = archive.FileName,
+            endianness = archive.Header.IsLittleEndian ? "little" : "big",
+            version = archive.Header.Version,
+            platform = archive.Header.PlatformName,
+            flags = $"0x{archive.Header.Flags:X8}",
+            compressed = archive.Header.IsCompressed,
+            rootResourceId = $"{archive.Header.RootResourceId:X16}",
+            resourceCount = archive.Resources.Count,
+            resources = manifestEntries
+        };
+
+        string json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(Path.Combine(outputDir, "manifest.json"), json, Encoding.UTF8);
+
+        Console.WriteLine($"Unpacked {archive.Resources.Count,4} resources | {archive.FileName} -> {outputDir}");
+    }
+}
+
+public sealed class BndlArchive
+{
+    public string FileName { get; }
+    public BndlHeader Header { get; }
+    public byte[] DebugXml { get; }
+    public IReadOnlyList<BndlResource> Resources { get; }
+
+    private BndlArchive(string fileName, BndlHeader header, byte[] debugXml, List<BndlResource> resources)
+    {
+        FileName = fileName;
+        Header = header;
+        DebugXml = debugXml;
+        Resources = resources;
+    }
+
+    public static BndlArchive Parse(string fileName, ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 0x30 || data[0] != (byte)'b' || data[1] != (byte)'n' || data[2] != (byte)'d' || data[3] != (byte)'2')
+        {
+            throw new InvalidDataException($"'{fileName}' is not a valid Criterion 'bnd2' archive.");
+        }
+
+        uint versionLe = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(0x04, 4));
+        bool isLe = versionLe <= 0xFFFF;
+
+        uint version = ReadU32(data, 0x04, isLe);
+        uint platform = ReadU32(data, 0x08, isLe);
+        uint debugOffset = ReadU32(data, 0x0C, isLe);
+        uint entryCount = ReadU32(data, 0x10, isLe);
+        uint entriesOffset = ReadU32(data, 0x14, isLe);
+        uint pool0Offset = ReadU32(data, 0x18, isLe);
+        uint pool1Offset = ReadU32(data, 0x1C, isLe);
+        uint pool2Offset = ReadU32(data, 0x20, isLe);
+        uint flags = ReadU32(data, 0x24, isLe);
+        ulong rootResourceId = version >= 5 && data.Length >= 0x30
+            ? ReadU64(data, 0x28, isLe)
+            : 0;
+
+        var header = new BndlHeader(
+            isLe, version, platform, debugOffset, entryCount,
+            entriesOffset, new[] { pool0Offset, pool1Offset, pool2Offset },
+            flags, rootResourceId);
+
+        byte[] debugXml = Array.Empty<byte>();
+        if (debugOffset > 0 && debugOffset < entriesOffset && entriesOffset <= data.Length)
+        {
+            debugXml = data.Slice((int)debugOffset, (int)(entriesOffset - debugOffset))
+                           .TrimEnd((byte)0)
+                           .ToArray();
+        }
+
+        // NFSMW 2012 (bnd2 v5) uses 0x48-byte resource entries; older bnd2 variants use 0x40.
+        int entryStride = version >= 5 ? 0x48 : 0x40;
+        var resources = new List<BndlResource>((int)entryCount);
+
+        for (int i = 0; i < entryCount; i++)
+        {
+            int baseOffset = (int)entriesOffset + (i * entryStride);
+            if (baseOffset + entryStride > data.Length)
+            {
+                throw new EndOfStreamException($"Unexpected end of file while reading resource entry {i}.");
+            }
+
+            ulong resourceId = ReadU64(data, baseOffset + 0x00, isLe);
+            ulong importHash = ReadU64(data, baseOffset + 0x08, isLe);
+
+            uint[] uncompRaw =
+            {
+                ReadU32(data, baseOffset + 0x10, isLe),
+                ReadU32(data, baseOffset + 0x14, isLe),
+                ReadU32(data, baseOffset + 0x18, isLe)
+            };
+
+            uint[] compSizes =
+            {
+                ReadU32(data, baseOffset + 0x1C, isLe),
+                ReadU32(data, baseOffset + 0x20, isLe),
+                ReadU32(data, baseOffset + 0x24, isLe)
+            };
+
+            uint[] relOffsets =
+            {
+                ReadU32(data, baseOffset + 0x28, isLe),
+                ReadU32(data, baseOffset + 0x2C, isLe),
+                ReadU32(data, baseOffset + 0x30, isLe)
+            };
+
+            uint importOffset = ReadU32(data, baseOffset + 0x34, isLe);
+            uint typeId = ReadU32(data, baseOffset + 0x38, isLe);
+            ushort importCount = ReadU16(data, baseOffset + 0x3C, isLe);
+            byte entryFlags = data[baseOffset + 0x3E];
+            byte streamIndex = data[baseOffset + 0x3F];
+
+            var chunks = new List<BndlChunk>(3);
+            for (int c = 0; c < 3; c++)
+            {
+                uint uncompSize = uncompRaw[c] & 0x0FFFFFFF;
+                int alignment = 1 << (int)(uncompRaw[c] >> 28);
+                uint compSize = compSizes[c];
+
+                if (compSize == 0 && uncompSize == 0)
+                    continue;
+
+                long absOffset = (long)header.PoolOffsets[c] + relOffsets[c];
+                if (absOffset < 0 || absOffset + compSize > data.Length)
+                {
+                    throw new InvalidDataException(
+                        $"Resource {resourceId:X16} chunk {c} points outside file bounds (0x{absOffset:X} + 0x{compSize:X}).");
+                }
+
+                ReadOnlySpan<byte> rawSlice = data.Slice((int)absOffset, (int)compSize);
+                byte[] payload = (header.IsCompressed || (compSize != uncompSize && LooksLikeZlib(rawSlice)))
+                    ? DecompressZlib(rawSlice, (int)uncompSize)
+                    : rawSlice.ToArray();
+
+                chunks.Add(new BndlChunk(c, absOffset, compSize, alignment, payload));
+            }
+
+            resources.Add(new BndlResource(
+                i, resourceId, importHash, typeId, ResolveTypeName(typeId),
+                importOffset, importCount, entryFlags, streamIndex, chunks));
+        }
+
+        return new BndlArchive(fileName, header, debugXml, resources);
+    }
+
+    private static bool LooksLikeZlib(ReadOnlySpan<byte> blob)
+    {
+        if (blob.Length < 2) return false;
+        byte cmf = blob[0];
+        byte flg = blob[1];
+        return (cmf & 0x0F) == 8 && ((cmf << 8) + flg) % 31 == 0;
+    }
+
+    private static byte[] DecompressZlib(ReadOnlySpan<byte> compressed, int expectedSize)
+    {
+        using var input = new MemoryStream(compressed.ToArray());
+        using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+        using var output = expectedSize > 0 ? new MemoryStream(expectedSize) : new MemoryStream();
+        zlib.CopyTo(output);
+        return output.ToArray();
+    }
+
+    private static uint ReadU32(ReadOnlySpan<byte> buf, int offset, bool isLe) =>
+        isLe ? BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(offset, 4))
+             : BinaryPrimitives.ReadUInt32BigEndian(buf.Slice(offset, 4));
+
+    private static ulong ReadU64(ReadOnlySpan<byte> buf, int offset, bool isLe) =>
+        isLe ? BinaryPrimitives.ReadUInt64LittleEndian(buf.Slice(offset, 8))
+             : BinaryPrimitives.ReadUInt64BigEndian(buf.Slice(offset, 8));
+
+    private static ushort ReadU16(ReadOnlySpan<byte> buf, int offset, bool isLe) =>
+        isLe ? BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(offset, 2))
+             : BinaryPrimitives.ReadUInt16BigEndian(buf.Slice(offset, 2));
+
+    private static string ResolveTypeName(uint typeId) => typeId switch
+    {
+        0x0000 => "Texture",
+        0x0001 => "Material",
+        0x0002 => "VertexDescriptor",
+        0x0003 => "VertexProgramState",
+        0x0004 => "Renderable",
+        0x0005 => "MaterialTechnique",
+        0x0006 => "TextureState",
+        0x0007 => "DepthStencilState",
+        0x0008 => "RasterizerState",
+        0x0009 => "BlendState",
+        0x000C => "ShaderProgramBuffer",
+        0x0012 => "Font",
+        0x0015 => "LuaScript",
+        0x0019 => "InstanceList",
+        0x0024 => "Model",
+        0x0027 => "Shader",
+        0x002A => "PolygonSoupList",
+        0x0041 => "VehicleList",
+        0x0043 => "EventData",
+        0x1000 => "SoundBank",
+        0x1001 => "WaveContainer",
+        0x2710 => "DebugData",
+        _ => $"Type_{typeId:X4}"
+    };
+}
+
+public sealed record BndlHeader(
+    bool IsLittleEndian,
+    uint Version,
+    uint Platform,
+    uint DebugOffset,
+    uint EntryCount,
+    uint EntriesOffset,
+    uint[] PoolOffsets,
+    uint Flags,
+    ulong RootResourceId)
+{
+    public bool IsCompressed => (Flags & 0x01) != 0;
+    public string PlatformName => Platform switch
+    {
+        1 => "PC",
+        2 => "Xbox360",
+        3 => "PS3",
+        _ => $"Unknown ({Platform})"
+    };
+}
+
+public sealed record BndlResource(
+    int Index,
+    ulong ResourceId,
+    ulong ImportHash,
+    uint TypeId,
+    string TypeName,
+    uint ImportOffset,
+    ushort ImportCount,
+    byte EntryFlags,
+    byte StreamIndex,
+    IReadOnlyList<BndlChunk> Chunks);
+
+public sealed record BndlChunk(
+    int Index,
+    long AbsoluteOffset,
+    uint CompressedSize,
+    int Alignment,
+    byte[] Data);
