@@ -127,6 +127,3 @@ Inspecting a raw `GAMEPLAY.BNDL` (`bnd2` version `5`, PC) header and entry table
 
 - **OS:** Windows 10 / 11 (x64)
 - **SDK:** .NET 8.0 SDK (or newer) with Windows Desktop Runtime
-
-```powershell
-dotnet publish .\BndlUnpacker.csproj -c Release -r win-x64 --self-contained false -o .\build
